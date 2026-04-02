@@ -29,7 +29,7 @@ import (
 )
 
 // PushChainLogs sends causal chains as structured OTEL log records.
-func (e *OTLPExporter) PushChainLogs(chains []correlate.CausalChain, hostname string) error {
+func (e *OTLPExporter) PushChainLogs(chains []correlate.CausalChain) error {
 	if e == nil || len(chains) == 0 {
 		return nil
 	}
@@ -50,29 +50,40 @@ func (e *OTLPExporter) PushChainLogs(chains []correlate.CausalChain, hostname st
 				Key: "ingero.chain.recommendations", Value: stringVal(string(recsJSON)),
 			})
 		}
+		if chain.Severity == "HIGH" {
+			// semconv: error.type (Stable) on log records.
+			attrs = append(attrs, otlpKeyValue{
+				Key: "error.type", Value: stringVal(chain.RootCause),
+			})
+		}
 
+		// semconv: SeverityNumber mapping (Stable).
+		// INFO=9, WARN=13, ERROR=17.
 		severity := otlpSeverityWarn
+		severityText := "WARN"
 		if chain.Severity == "HIGH" {
 			severity = otlpSeverityError
+			severityText = "ERROR"
 		} else if chain.Severity == "LOW" {
 			severity = otlpSeverityInfo
+			severityText = "INFO"
 		}
 
 		records = append(records, otlpLogRecord{
-			TimeUnixNano:         fmt.Sprintf("%d", now.UnixNano()),
-			SeverityNumber:       severity,
-			SeverityText:         chain.Severity,
-			Body:                 &otlpAnyValue{StringValue: &chain.Summary},
-			Attributes:           attrs,
+			TimeUnixNano:   fmt.Sprintf("%d", now.UnixNano()),
+			SeverityNumber: severity,
+			SeverityText:   severityText,
+			Body:           &otlpAnyValue{StringValue: &chain.Summary},
+			Attributes:     attrs,
 		})
 	}
 
-	return e.pushLogs(records, hostname)
+	return e.pushLogs(records)
 }
 
 // PushAnomalyLogs sends anomalous operation stats as OTEL log records.
 // Called when the stats engine detects p99 spikes or unusual patterns.
-func (e *OTLPExporter) PushAnomalyLogs(ops []stats.OpStats, hostname string) error {
+func (e *OTLPExporter) PushAnomalyLogs(ops []stats.OpStats) error {
 	if e == nil || len(ops) == 0 {
 		return nil
 	}
@@ -103,24 +114,15 @@ func (e *OTLPExporter) PushAnomalyLogs(ops []stats.OpStats, hostname string) err
 		})
 	}
 
-	return e.pushLogs(records, hostname)
+	return e.pushLogs(records)
 }
 
-func (e *OTLPExporter) pushLogs(records []otlpLogRecord, hostname string) error {
-	resourceAttrs := []otlpKeyValue{
-		{Key: "service.name", Value: stringVal("ingero")},
-	}
-	if hostname != "" {
-		resourceAttrs = append(resourceAttrs, otlpKeyValue{
-			Key: "host.name", Value: stringVal(hostname),
-		})
-	}
-
+func (e *OTLPExporter) pushLogs(records []otlpLogRecord) error {
 	payload := otlpLogsPayload{
 		ResourceLogs: []otlpResourceLogs{{
-			Resource: otlpResource{Attributes: resourceAttrs},
+			Resource: otlpResource{Attributes: e.resourceAttributes()},
 			ScopeLogs: []otlpScopeLogs{{
-				Scope:      otlpScope{Name: "ingero", Version: "0.9.0"},
+				Scope:      otlpScope{Name: "ingero", Version: e.config.Version},
 				LogRecords: records,
 			}},
 		}},

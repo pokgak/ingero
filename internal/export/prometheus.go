@@ -84,7 +84,7 @@ func (p *PrometheusServer) handleMetrics(w http.ResponseWriter, r *http.Request)
 
 	var b strings.Builder
 
-	// System metrics (OTEL semantic conventions).
+	// System metrics (OTel semconv: system.* namespace).
 	if snap.System != nil {
 		b.WriteString("# HELP system_cpu_utilization System CPU utilization ratio\n")
 		b.WriteString("# TYPE system_cpu_utilization gauge\n")
@@ -94,33 +94,40 @@ func (p *PrometheusServer) handleMetrics(w http.ResponseWriter, r *http.Request)
 		b.WriteString("# TYPE system_memory_utilization gauge\n")
 		fmt.Fprintf(&b, "system_memory_utilization %f\n", snap.System.MemUsedPct/100)
 
-		b.WriteString("# HELP system_memory_usage_available Available memory in bytes\n")
-		b.WriteString("# TYPE system_memory_usage_available gauge\n")
-		fmt.Fprintf(&b, "system_memory_usage_available %d\n", snap.System.MemAvailMB*1024*1024)
+		// semconv: system.memory.linux.available (unit: bytes)
+		b.WriteString("# HELP system_memory_linux_available Available memory in bytes (Linux MemAvailable)\n")
+		b.WriteString("# TYPE system_memory_linux_available gauge\n")
+		fmt.Fprintf(&b, "system_memory_linux_available %d\n", snap.System.MemAvailMB*1024*1024)
 
-		b.WriteString("# HELP system_cpu_load_average_1m 1-minute load average\n")
-		b.WriteString("# TYPE system_cpu_load_average_1m gauge\n")
-		fmt.Fprintf(&b, "system_cpu_load_average_1m %f\n", snap.System.LoadAvg1)
+		// semconv: system.paging.usage (unit: bytes)
+		b.WriteString("# HELP system_paging_usage_bytes Swap usage in bytes\n")
+		b.WriteString("# TYPE system_paging_usage_bytes gauge\n")
+		fmt.Fprintf(&b, "system_paging_usage_bytes{system_paging_state=\"used\"} %d\n", snap.System.SwapUsedMB*1024*1024)
+
+		// No semconv for load average — vendor namespace.
+		b.WriteString("# HELP ingero_system_load_average_1m 1-minute load average\n")
+		b.WriteString("# TYPE ingero_system_load_average_1m gauge\n")
+		fmt.Fprintf(&b, "ingero_system_load_average_1m %f\n", snap.System.LoadAvg1)
 	}
 
-	// Per-operation metrics.
-	b.WriteString("# HELP gpu_cuda_operation_duration_microseconds CUDA operation latency percentiles\n")
-	b.WriteString("# TYPE gpu_cuda_operation_duration_microseconds gauge\n")
+	// Per-operation metrics (vendor namespace: ingero_cuda_*).
+	b.WriteString("# HELP ingero_cuda_operation_duration_microseconds CUDA/host operation latency percentiles\n")
+	b.WriteString("# TYPE ingero_cuda_operation_duration_microseconds gauge\n")
 
 	for _, op := range snap.Ops {
 		source := op.Source.String()
-		labels := fmt.Sprintf(`source="%s",operation="%s"`, source, op.Op)
+		labels := fmt.Sprintf(`ingero_source="%s",ingero_operation="%s"`, source, op.Op)
 
-		fmt.Fprintf(&b, "gpu_cuda_operation_duration_microseconds{%s,percentile=\"p50\"} %f\n", labels, float64(op.P50.Microseconds()))
-		fmt.Fprintf(&b, "gpu_cuda_operation_duration_microseconds{%s,percentile=\"p95\"} %f\n", labels, float64(op.P95.Microseconds()))
-		fmt.Fprintf(&b, "gpu_cuda_operation_duration_microseconds{%s,percentile=\"p99\"} %f\n", labels, float64(op.P99.Microseconds()))
+		fmt.Fprintf(&b, "ingero_cuda_operation_duration_microseconds{%s,ingero_percentile=\"p50\"} %f\n", labels, float64(op.P50.Microseconds()))
+		fmt.Fprintf(&b, "ingero_cuda_operation_duration_microseconds{%s,ingero_percentile=\"p95\"} %f\n", labels, float64(op.P95.Microseconds()))
+		fmt.Fprintf(&b, "ingero_cuda_operation_duration_microseconds{%s,ingero_percentile=\"p99\"} %f\n", labels, float64(op.P99.Microseconds()))
 	}
 
-	b.WriteString("# HELP gpu_cuda_operation_count Total event count per operation\n")
-	b.WriteString("# TYPE gpu_cuda_operation_count counter\n")
+	b.WriteString("# HELP ingero_cuda_operation_count Total event count per operation\n")
+	b.WriteString("# TYPE ingero_cuda_operation_count counter\n")
 	for _, op := range snap.Ops {
 		source := op.Source.String()
-		fmt.Fprintf(&b, "gpu_cuda_operation_count{source=\"%s\",operation=\"%s\"} %d\n", source, op.Op, op.Count)
+		fmt.Fprintf(&b, "ingero_cuda_operation_count{ingero_source=\"%s\",ingero_operation=\"%s\"} %d\n", source, op.Op, op.Count)
 	}
 
 	b.WriteString("# HELP ingero_anomaly_count Total anomaly events\n")

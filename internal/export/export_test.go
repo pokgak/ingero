@@ -118,20 +118,21 @@ func TestPrometheusMetrics_WithSnapshot(t *testing.T) {
 	checks := []string{
 		"system_cpu_utilization",
 		"system_memory_utilization",
-		"system_memory_usage_available",
-		"system_cpu_load_average_1m",
-		"gpu_cuda_operation_duration_microseconds",
-		"gpu_cuda_operation_count",
+		"system_memory_linux_available",
+		"system_paging_usage_bytes",
+		"ingero_system_load_average_1m",
+		"ingero_cuda_operation_duration_microseconds",
+		"ingero_cuda_operation_count",
 		"ingero_anomaly_count",
-		`operation="cudaLaunchKernel"`,
-		`operation="cuLaunchKernel"`,
-		`operation="sched_switch"`,
-		`source="cuda"`,
-		`source="driver"`,
-		`source="host"`,
-		`percentile="p50"`,
-		`percentile="p95"`,
-		`percentile="p99"`,
+		`ingero_operation="cudaLaunchKernel"`,
+		`ingero_operation="cuLaunchKernel"`,
+		`ingero_operation="sched_switch"`,
+		`ingero_source="cuda"`,
+		`ingero_source="driver"`,
+		`ingero_source="host"`,
+		`ingero_percentile="p50"`,
+		`ingero_percentile="p95"`,
+		`ingero_percentile="p99"`,
 	}
 
 	for _, check := range checks {
@@ -304,9 +305,9 @@ func TestOTLP_BuildPayload(t *testing.T) {
 
 	metrics := rm.ScopeMetrics[0].Metrics
 
-	// Should have: 4 system + 3 percentiles + 1 count + 1 anomaly = 9 metrics.
-	if len(metrics) != 9 {
-		t.Errorf("expected 9 metrics, got %d", len(metrics))
+	// Should have: 5 system + 3 percentiles + 1 count + 1 anomaly = 10 metrics.
+	if len(metrics) != 10 {
+		t.Errorf("expected 10 metrics, got %d", len(metrics))
 		for _, m := range metrics {
 			t.Logf("  metric: %s", m.Name)
 		}
@@ -326,8 +327,8 @@ func TestOTLP_BuildPayload(t *testing.T) {
 	for _, name := range []string{
 		"system.cpu.utilization",
 		"system.memory.utilization",
-		"gpu.cuda.operation.duration",
-		"gpu.cuda.operation.count",
+		"ingero.cuda.operation.duration",
+		"ingero.cuda.operation.count",
 		"ingero.anomaly.count",
 	} {
 		if !strings.Contains(jsonStr, name) {

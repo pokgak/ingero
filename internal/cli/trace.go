@@ -375,9 +375,12 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 	// Step 4b: Create OTEL exporters (disabled by default).
 	var otlpExporter *export.OTLPExporter
 	if traceOTLP != "" {
+		otlpHostname, _ := os.Hostname()
 		otlpExporter = export.NewOTLP(export.OTLPConfig{
 			Endpoint: traceOTLP,
 			Insecure: true, // Default to insecure for localhost development.
+			Hostname: otlpHostname,
+			Version:  version.String(),
 			DebugLog: debugf,
 		})
 		debugf("OTLP: configured endpoint=%s", traceOTLP)
@@ -586,9 +589,6 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 	// OTLP push is rate-limited: only every ExportInterval seconds (default 10s).
 	// Only created when at least one exporter is configured, to avoid spinning
 	// a sysinfo.Collector goroutine (reading /proc every second) for nothing.
-	// Resolve hostname for OTEL resource attributes.
-	otlpHostname, _ := os.Hostname()
-
 	var onSnapshot func(*stats.Snapshot)
 	if promSrv != nil || otlpExporter != nil {
 		var otlpPushCount int
@@ -609,7 +609,7 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 							anomalies = append(anomalies, op)
 						}
 					}
-					if err := otlpExporter.PushAnomalyLogs(anomalies, otlpHostname); err != nil {
+					if err := otlpExporter.PushAnomalyLogs(anomalies); err != nil {
 						debugf("OTLP: anomaly logs push error: %v", err)
 					}
 				}
@@ -621,10 +621,10 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 	var onChains func([]correlate.CausalChain)
 	if otlpExporter != nil {
 		onChains = func(chains []correlate.CausalChain) {
-			if err := otlpExporter.PushTraces(chains, otlpHostname); err != nil {
+			if err := otlpExporter.PushTraces(chains); err != nil {
 				debugf("OTLP: traces push error: %v", err)
 			}
-			if err := otlpExporter.PushChainLogs(chains, otlpHostname); err != nil {
+			if err := otlpExporter.PushChainLogs(chains); err != nil {
 				debugf("OTLP: chain logs push error: %v", err)
 			}
 		}

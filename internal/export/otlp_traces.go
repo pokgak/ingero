@@ -28,12 +28,12 @@ import (
 // PushTraces sends causal chains as OTEL traces to the configured endpoint.
 // Each chain becomes a trace with a root span and child spans per timeline event.
 // No-op if the exporter is nil or chains is empty.
-func (e *OTLPExporter) PushTraces(chains []correlate.CausalChain, hostname string) error {
+func (e *OTLPExporter) PushTraces(chains []correlate.CausalChain) error {
 	if e == nil || len(chains) == 0 {
 		return nil
 	}
 
-	payload := buildTracesPayload(chains, hostname)
+	payload := e.buildTracesPayload(chains)
 
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -127,16 +127,7 @@ type otlpSpanStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
-func buildTracesPayload(chains []correlate.CausalChain, hostname string) otlpTracesPayload {
-	resourceAttrs := []otlpKeyValue{
-		{Key: "service.name", Value: stringVal("ingero")},
-	}
-	if hostname != "" {
-		resourceAttrs = append(resourceAttrs, otlpKeyValue{
-			Key: "host.name", Value: stringVal(hostname),
-		})
-	}
-
+func (e *OTLPExporter) buildTracesPayload(chains []correlate.CausalChain) otlpTracesPayload {
 	var allSpans []otlpSpan
 
 	for _, chain := range chains {
@@ -148,16 +139,25 @@ func buildTracesPayload(chains []correlate.CausalChain, hostname string) otlpTra
 		startNano := now.Add(-chainDuration).UnixNano()
 		endNano := now.UnixNano()
 
+		// semconv: error.type (Stable) for error classification on spans.
+		// Span status: 0=UNSET, 1=OK, 2=ERROR.
 		statusCode := 0
 		if chain.Severity == "HIGH" {
 			statusCode = 2 // ERROR
 		}
 
+		// Vendor-namespaced attributes (ingero.*) for chain-specific data.
 		rootAttrs := []otlpKeyValue{
 			{Key: "ingero.chain.id", Value: stringVal(chain.ID)},
 			{Key: "ingero.chain.severity", Value: stringVal(chain.Severity)},
 			{Key: "ingero.chain.root_cause", Value: stringVal(chain.RootCause)},
 			{Key: "ingero.chain.explanation", Value: stringVal(chain.Explanation)},
+		}
+		if chain.Severity == "HIGH" {
+			// semconv: error.type (Stable) — type/class of the error.
+			rootAttrs = append(rootAttrs, otlpKeyValue{
+				Key: "error.type", Value: stringVal(chain.RootCause),
+			})
 		}
 		for i, rec := range chain.Recommendations {
 			rootAttrs = append(rootAttrs, otlpKeyValue{
@@ -181,7 +181,7 @@ func buildTracesPayload(chains []correlate.CausalChain, hostname string) otlpTra
 		}
 		allSpans = append(allSpans, rootSpan)
 
-		// Child spans for each timeline event.
+		// Child spans for each timeline event in the causal chain.
 		for _, evt := range chain.Timeline {
 			childSpanID := randomHex(8)
 
@@ -198,7 +198,7 @@ func buildTracesPayload(chains []correlate.CausalChain, hostname string) otlpTra
 
 			childAttrs := []otlpKeyValue{
 				{Key: "ingero.layer", Value: stringVal(evt.Layer)},
-				{Key: "ingero.op", Value: stringVal(evt.Op)},
+				{Key: "ingero.operation", Value: stringVal(evt.Op)},
 				{Key: "ingero.detail", Value: stringVal(evt.Detail)},
 			}
 			if evt.Duration > 0 {
@@ -225,9 +225,9 @@ func buildTracesPayload(chains []correlate.CausalChain, hostname string) otlpTra
 
 	return otlpTracesPayload{
 		ResourceSpans: []otlpResourceSpans{{
-			Resource: otlpResource{Attributes: resourceAttrs},
+			Resource: otlpResource{Attributes: e.resourceAttributes()},
 			ScopeSpans: []otlpScopeSpans{{
-				Scope: otlpScope{Name: "ingero", Version: "0.9.0"},
+				Scope: otlpScope{Name: "ingero", Version: e.config.Version},
 				Spans: allSpans,
 			}},
 		}},
