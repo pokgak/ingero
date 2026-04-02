@@ -41,6 +41,11 @@ type OTLPConfig struct {
 	Hostname       string // host.name resource attribute (auto-detected if empty)
 	Version        string // service.version resource attribute
 
+	// Session metadata — populated from discover.* at trace startup.
+	GPUModel  string // e.g., "NVIDIA H100 80GB HBM3"
+	GPUDriver string // e.g., "590.48.01"
+	Kernel    string // e.g., "5.15.0-94-generic"
+
 	// DebugLog is called for debug messages when set (typically cli.debugf).
 	DebugLog func(format string, args ...any)
 }
@@ -198,6 +203,15 @@ func (e *OTLPExporter) resourceAttributes() []otlpKeyValue {
 	}
 	if e.config.Hostname != "" {
 		attrs = append(attrs, otlpKeyValue{Key: "host.name", Value: stringVal(e.config.Hostname)})
+	}
+	if e.config.GPUModel != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "ingero.gpu.model", Value: stringVal(e.config.GPUModel)})
+	}
+	if e.config.GPUDriver != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "ingero.gpu.driver", Value: stringVal(e.config.GPUDriver)})
+	}
+	if e.config.Kernel != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "os.kernel.version", Value: stringVal(e.config.Kernel)})
 	}
 	return attrs
 }
