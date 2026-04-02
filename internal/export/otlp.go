@@ -38,6 +38,13 @@ type OTLPConfig struct {
 	Insecure       bool
 	ExportInterval int // seconds between pushes (default 10)
 	Headers        map[string]string
+	Hostname       string // host.name resource attribute (auto-detected if empty)
+	Version        string // service.version resource attribute
+
+	// Session metadata — populated from discover.* at trace startup.
+	GPUModel  string // e.g., "NVIDIA H100 80GB HBM3"
+	GPUDriver string // e.g., "590.48.01"
+	Kernel    string // e.g., "5.15.0-94-generic"
 
 	// DebugLog is called for debug messages when set (typically cli.debugf).
 	DebugLog func(format string, args ...any)
@@ -185,6 +192,30 @@ func (e *OTLPExporter) metricsURL() string {
 	return fmt.Sprintf("%s://%s/v1/metrics", scheme, endpoint)
 }
 
+// resourceAttributes returns the standard OTel resource attributes.
+// Uses stable semconv: service.name, service.version, host.name.
+func (e *OTLPExporter) resourceAttributes() []otlpKeyValue {
+	attrs := []otlpKeyValue{
+		{Key: "service.name", Value: stringVal("ingero")},
+	}
+	if e.config.Version != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "service.version", Value: stringVal(e.config.Version)})
+	}
+	if e.config.Hostname != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "host.name", Value: stringVal(e.config.Hostname)})
+	}
+	if e.config.GPUModel != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "ingero.gpu.model", Value: stringVal(e.config.GPUModel)})
+	}
+	if e.config.GPUDriver != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "ingero.gpu.driver", Value: stringVal(e.config.GPUDriver)})
+	}
+	if e.config.Kernel != "" {
+		attrs = append(attrs, otlpKeyValue{Key: "os.kernel.version", Value: stringVal(e.config.Kernel)})
+	}
+	return attrs
+}
+
 func (e *OTLPExporter) debugf(format string, args ...any) {
 	if e.config.DebugLog != nil {
 		e.config.DebugLog(format, args...)
@@ -263,27 +294,36 @@ func (e *OTLPExporter) buildMetricsPayload(snap *stats.Snapshot) otlpPayload {
 
 	var metrics []otlpMetric
 
-	// System metrics.
+	// System metrics (OTel semconv: system.* namespace, Development stability).
 	if snap.System != nil {
 		metrics = append(metrics,
+			// semconv: system.cpu.utilization (Gauge, unit "1", ratio 0-1)
 			gaugeMetric("system.cpu.utilization", "System CPU utilization ratio", "1",
 				nowNano, snap.System.CPUPercent/100, nil),
+			// semconv: system.memory.utilization (Gauge, unit "1", ratio 0-1)
 			gaugeMetric("system.memory.utilization", "System memory utilization ratio", "1",
 				nowNano, snap.System.MemUsedPct/100, nil),
-			gaugeMetricInt("system.memory.usage.available", "Available memory", "By",
+			// semconv: system.memory.linux.available (UpDownCounter, unit "By")
+			gaugeMetricInt("system.memory.linux.available", "Available memory (Linux MemAvailable)", "By",
 				nowNano, snap.System.MemAvailMB*1024*1024, nil),
-			gaugeMetric("system.cpu.load_average.1m", "1-minute load average", "1",
+			// semconv: system.paging.usage (UpDownCounter, unit "By")
+			gaugeMetricInt("system.paging.usage", "Swap usage", "By",
+				nowNano, snap.System.SwapUsedMB*1024*1024,
+				[]otlpKeyValue{{Key: "system.paging.state", Value: stringVal("used")}}),
+			// No semconv for load average — use vendor namespace.
+			gaugeMetric("ingero.system.load_average.1m", "1-minute load average", "1",
 				nowNano, snap.System.LoadAvg1, nil),
 		)
 	}
 
-	// Per-operation metrics.
+	// Per-operation CUDA/host metrics (vendor namespace: ingero.*).
+	// No official OTel semconv for CUDA operations.
 	for _, op := range snap.Ops {
 		source := op.Source.String()
 
 		labels := []otlpKeyValue{
-			{Key: "source", Value: stringVal(source)},
-			{Key: "operation", Value: stringVal(op.Op)},
+			{Key: "ingero.source", Value: stringVal(source)},
+			{Key: "ingero.operation", Value: stringVal(op.Op)},
 		}
 
 		// Duration percentiles (gauge, microseconds).
@@ -296,11 +336,11 @@ func (e *OTLPExporter) buildMetricsPayload(snap *stats.Snapshot) otlpPayload {
 			{"p99", op.P99},
 		} {
 			pctLabels := append(append([]otlpKeyValue{}, labels...), otlpKeyValue{
-				Key: "percentile", Value: stringVal(pct.name),
+				Key: "ingero.percentile", Value: stringVal(pct.name),
 			})
 			metrics = append(metrics, gaugeMetric(
-				"gpu.cuda.operation.duration",
-				"CUDA operation latency percentile",
+				"ingero.cuda.operation.duration",
+				"CUDA/host operation latency percentile",
 				"us",
 				nowNano,
 				float64(pct.val.Microseconds()),
@@ -310,7 +350,7 @@ func (e *OTLPExporter) buildMetricsPayload(snap *stats.Snapshot) otlpPayload {
 
 		// Event count (cumulative sum).
 		metrics = append(metrics, sumMetric(
-			"gpu.cuda.operation.count",
+			"ingero.cuda.operation.count",
 			"Total events per operation",
 			"{event}",
 			nowNano,
@@ -332,15 +372,12 @@ func (e *OTLPExporter) buildMetricsPayload(snap *stats.Snapshot) otlpPayload {
 	return otlpPayload{
 		ResourceMetrics: []otlpResourceMetrics{{
 			Resource: otlpResource{
-				Attributes: []otlpKeyValue{
-					{Key: "service.name", Value: stringVal("ingero")},
-					{Key: "service.version", Value: stringVal("0.8.0")},
-				},
+				Attributes: e.resourceAttributes(),
 			},
 			ScopeMetrics: []otlpScopeMetrics{{
 				Scope: otlpScope{
 					Name:    "ingero",
-					Version: "0.8.0",
+					Version: e.config.Version,
 				},
 				Metrics: metrics,
 			}},

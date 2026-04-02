@@ -263,7 +263,7 @@ func runSyntheticScenario(ctx context.Context, s *synth.Scenario, loop bool) err
 	if demoJSON {
 		err = runJSONMode(ctx, ch, collector, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	} else {
-		err = runTableMode(ctx, ch, collector, 0, nil, noDrops, nil, nil, correlator, nil, nil, nil, nil, nil, nil, nil)
+		err = runTableMode(ctx, ch, collector, 0, nil, noDrops, nil, nil, nil, nil, correlator, nil, nil, nil, nil, nil, nil, nil)
 	}
 
 	if !demoJSON {
@@ -496,7 +496,7 @@ func runGPUScenario(ctx context.Context, s *synth.Scenario) error {
 	if demoJSON {
 		runJSONMode(workloadCtx, merged, collector, demoPIDFilter, nil, resolver, nil, nil, nil, nil, demoPIDFilter, nil, nil, trackPID)
 	} else {
-		runTableMode(workloadCtx, merged, collector, uint32(targetPID), demoPIDFilter, droppedFn, nil, nil, corr, resolver, nil, nil, nil, demoPIDFilter, nil, nil, trackPID)
+		runTableMode(workloadCtx, merged, collector, uint32(targetPID), demoPIDFilter, droppedFn, nil, nil, nil, nil, corr, resolver, nil, nil, nil, demoPIDFilter, nil, nil, trackPID)
 	}
 
 	// Print insight after the table.

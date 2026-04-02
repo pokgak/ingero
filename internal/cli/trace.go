@@ -374,12 +374,21 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 
 	// Step 4b: Create OTEL exporters (disabled by default).
 	var otlpExporter *export.OTLPExporter
+	var eventLogBuf *export.EventLogBuffer
 	if traceOTLP != "" {
+		otlpHostname, _ := os.Hostname()
+		kernelVer, _ := discover.KernelVersion()
 		otlpExporter = export.NewOTLP(export.OTLPConfig{
-			Endpoint: traceOTLP,
-			Insecure: true, // Default to insecure for localhost development.
-			DebugLog: debugf,
+			Endpoint:  traceOTLP,
+			Insecure:  true, // Default to insecure for localhost development.
+			Hostname:  otlpHostname,
+			Version:   version.String(),
+			GPUModel:  discover.CheckGPUModel().Value,
+			GPUDriver: discover.CheckNVIDIA().Value,
+			Kernel:    kernelVer,
+			DebugLog:  debugf,
 		})
+		eventLogBuf = export.NewEventLogBuffer(otlpExporter, 100)
 		debugf("OTLP: configured endpoint=%s", traceOTLP)
 	}
 
@@ -454,6 +463,10 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 		}
 
 		defer func() {
+			// Flush any remaining OTEL event logs before shutdown.
+			if eventLogBuf != nil {
+				eventLogBuf.Flush()
+			}
 			// Wait for the batch writer goroutine to finish flushing
 			// before writing session metadata or closing the DB.
 			eventStore.WaitDone()
@@ -599,7 +612,38 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 					if err := otlpExporter.Push(snap); err != nil {
 						debugf("OTLP: push error: %v", err)
 					}
+					// Push anomalous ops as OTEL logs.
+					var anomalies []stats.OpStats
+					for _, op := range snap.Ops {
+						if op.P99 > 0 && op.Count > 0 {
+							anomalies = append(anomalies, op)
+						}
+					}
+					if err := otlpExporter.PushAnomalyLogs(anomalies); err != nil {
+						debugf("OTLP: anomaly logs push error: %v", err)
+					}
 				}
+			}
+		}
+	}
+
+	// onStoredEvent exports shouldStore()==true events as OTEL log records.
+	var onStoredEvent func(events.Event)
+	if eventLogBuf != nil {
+		onStoredEvent = func(evt events.Event) {
+			eventLogBuf.Record(evt)
+		}
+	}
+
+	// onChains pushes causal chains as OTEL traces and log records.
+	var onChains func([]correlate.CausalChain)
+	if otlpExporter != nil {
+		onChains = func(chains []correlate.CausalChain) {
+			if err := otlpExporter.PushTraces(chains); err != nil {
+				debugf("OTLP: traces push error: %v", err)
+			}
+			if err := otlpExporter.PushChainLogs(chains); err != nil {
+				debugf("OTLP: chain logs push error: %v", err)
 			}
 		}
 	}
@@ -670,7 +714,7 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 	if traceJSON {
 		return runJSONMode(ctx, merged, collector, pidFilter, eventStore, resolver, onSnapshot, podCache, snapFilter, procNames, cudaPIDs, tracker, stragglerDetector, trackPID)
 	}
-	return runTableMode(ctx, merged, collector, corrPID, pidFilter, droppedFn, onSnapshot, eventStore, corr, resolver, podCache, snapFilter, procNames, cudaPIDs, tracker, stragglerDetector, trackPID)
+	return runTableMode(ctx, merged, collector, corrPID, pidFilter, droppedFn, onSnapshot, onChains, onStoredEvent, eventStore, corr, resolver, podCache, snapFilter, procNames, cudaPIDs, tracker, stragglerDetector, trackPID)
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,7 +1228,7 @@ func (c *pidNameCache) Names() map[uint32]string {
 // runTableMode consumes events and refreshes a stats table every second.
 // corrPID is the correlator PID (single PID or 0 for aggregate).
 // pidFilter is the event-loop filter (nil = accept all).
-func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *stats.Collector, corrPID uint32, pidFilter map[uint32]bool, droppedFn func() uint64, onSnapshot func(*stats.Snapshot), eventStore *store.Store, corr *correlate.Engine, resolver *symtab.Resolver, podCache *k8s.PodCache, snapFilter *filter.SnapshotFilter, procNames *pidNameCache, cudaPIDs map[uint32]bool, memTracker *memtrack.Tracker, stragglerDet *straggler.Detector, onFork ...func(uint32)) error {
+func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *stats.Collector, corrPID uint32, pidFilter map[uint32]bool, droppedFn func() uint64, onSnapshot func(*stats.Snapshot), onChains func([]correlate.CausalChain), onStoredEvent func(events.Event), eventStore *store.Store, corr *correlate.Engine, resolver *symtab.Resolver, podCache *k8s.PodCache, snapFilter *filter.SnapshotFilter, procNames *pidNameCache, cudaPIDs map[uint32]bool, memTracker *memtrack.Tracker, stragglerDet *straggler.Detector, onFork ...func(uint32)) error {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -1258,8 +1302,13 @@ func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *s
 			}
 			// Store final chains before rendering (ticker stores intermediate
 			// chains, but the last snapshot may detect new/upgraded chains).
-			if eventStore != nil && len(chains) > 0 {
-				eventStore.RecordChains(chainsToStored(chains))
+			if len(chains) > 0 {
+				if eventStore != nil {
+					eventStore.RecordChains(chainsToStored(chains))
+				}
+				if onChains != nil {
+					onChains(chains)
+				}
 			}
 			renderTable(snap, droppedFn(), &linesDrawn, true, corrs, chains)
 			return nil
@@ -1278,8 +1327,13 @@ func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *s
 					chains = corr.SnapshotCausalChains(snap.Ops, corrPID)
 				}
 				// Store final chains (same as ctx.Done path).
-				if eventStore != nil && len(chains) > 0 {
-					eventStore.RecordChains(chainsToStored(chains))
+				if len(chains) > 0 {
+					if eventStore != nil {
+						eventStore.RecordChains(chainsToStored(chains))
+					}
+					if onChains != nil {
+						onChains(chains)
+					}
 				}
 				renderTable(snap, droppedFn(), &linesDrawn, true, corrs, chains)
 				return nil
@@ -1328,11 +1382,16 @@ func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *s
 			}
 
 			// Selective storage: decide whether to store individually.
-			if eventStore != nil {
+			if eventStore != nil || onStoredEvent != nil {
 				stored := shouldStore(evt, sessionStart, traceRecordAll, collector,
 					traceStackSamples, stackSamples, cudaPIDs)
 				if stored {
-					eventStore.Record(evt)
+					if eventStore != nil {
+						eventStore.Record(evt)
+					}
+					if onStoredEvent != nil {
+						onStoredEvent(evt)
+					}
 					storedEventCount++
 					// Track stack sample count for dedup limiting.
 					// Uses HashStackSymbols (ASLR-independent) to match shouldStore().
@@ -1340,10 +1399,12 @@ func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *s
 						stackSamples[events.HashStackSymbols(evt.Stack)]++
 					}
 				}
-				recordAggregate(aggs, evt, stored)
-				aggFlushCount++
-				if aggFlushCount%flushEveryN == 0 {
-					flushAggregates(aggs, eventStore, time.Now())
+				if eventStore != nil {
+					recordAggregate(aggs, evt, stored)
+					aggFlushCount++
+					if aggFlushCount%flushEveryN == 0 {
+						flushAggregates(aggs, eventStore, time.Now())
+					}
 				}
 			}
 
@@ -1475,12 +1536,15 @@ func runTableMode(ctx context.Context, eventCh <-chan events.Event, collector *s
 					corrs = corr.SnapshotCorrelations(snap.Ops, corrPID)
 					chains = corr.SnapshotCausalChains(snap.Ops, corrPID)
 				}
-				if eventStore != nil {
-					if len(chains) > 0 {
+				if len(chains) > 0 {
+					if eventStore != nil {
 						eventStore.RecordChains(chainsToStored(chains))
-					} else {
-						eventStore.ExpireChains(2 * time.Minute)
 					}
+					if onChains != nil {
+						onChains(chains)
+					}
+				} else if eventStore != nil {
+					eventStore.ExpireChains(2 * time.Minute)
 				}
 				renderTable(snap, droppedFn(), &linesDrawn, false, corrs, chains)
 			}
