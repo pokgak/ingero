@@ -62,6 +62,7 @@ var (
 	traceNoTCP        bool          // Disable TCP retransmit tracing.
 	traceNoNet        bool          // Disable network socket tracing.
 	traceRemediate    bool          // Enable VRAM tracking and UDS remediation endpoint.
+	traceNode         string        // Node name for multi-node tagging (auto-detected if empty).
 )
 
 var traceCmd = &cobra.Command{
@@ -100,6 +101,7 @@ func init() {
 	traceCmd.Flags().BoolVar(&traceNoTCP, "no-tcp", false, "disable TCP retransmit tracing")
 	traceCmd.Flags().BoolVar(&traceNoNet, "no-net", false, "disable network socket tracing")
 	traceCmd.Flags().BoolVar(&traceRemediate, "remediate", false, "enable VRAM tracking and UDS remediation endpoint (requires an external consumer; see docs/remediation-protocol.md)")
+	traceCmd.Flags().StringVar(&traceNode, "node", "", "node name for multi-node support (auto-detected from hostname if empty)")
 
 	rootCmd.AddCommand(traceCmd)
 }
@@ -407,6 +409,13 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 		eventStore = s
 		debugf("recording to %s", dbPath)
 
+		// Set node name for multi-node tagging.
+		node := traceNode
+		if node == "" {
+			node, _ = os.Hostname()
+		}
+		eventStore.SetNode(node)
+
 		// Set size-based DB limit if --max-db is specified.
 		if traceMaxDB != "" && traceMaxDB != "0" {
 			maxBytes, err := store.ParseSize(traceMaxDB)
@@ -434,6 +443,7 @@ func traceRunE(cmd *cobra.Command, args []string) error {
 			IngeroVer: version.String(),
 			PIDFilter: formatPIDFilter(targetPIDs),
 			Flags:     formatTraceFlags(),
+			Node:      node,
 		}
 		sessionID, err = eventStore.StartSession(session)
 		if err != nil {

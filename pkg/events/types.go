@@ -453,6 +453,7 @@ type Event struct {
 	RetCode   int32         // CUDA return code (0 = success)
 	Stack     []StackFrame  // userspace stack trace (nil when --stack not enabled)
 	CGroupID  uint64        // cgroup v2 inode ID (0 or 1 = no meaningful cgroup)
+	Node      string        // hostname or node name (empty = single-node / unset)
 
 	// CUDA Graph fields (only populated for SourceCUDAGraph events):
 	StreamHandle uint64 // stream for BeginCapture/EndCapture/Launch

@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS events (
 	arg0       INTEGER NOT NULL DEFAULT 0,
 	arg1       INTEGER NOT NULL DEFAULT 0,
 	ret_code   INTEGER NOT NULL DEFAULT 0,
-	stack_hash INTEGER NOT NULL DEFAULT 0  -- FK to stack_traces.hash (0 = no stack)
+	stack_hash INTEGER NOT NULL DEFAULT 0, -- FK to stack_traces.hash (0 = no stack)
+	node       TEXT NOT NULL DEFAULT ''   -- hostname for multi-node support
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
@@ -110,20 +111,28 @@ CREATE INDEX IF NOT EXISTS idx_cgroup_metadata_container_id ON cgroup_metadata(c
 const migrateAddPodName = `ALTER TABLE cgroup_metadata ADD COLUMN pod_name TEXT NOT NULL DEFAULT ''`
 const migrateAddNamespace = `ALTER TABLE cgroup_metadata ADD COLUMN namespace TEXT NOT NULL DEFAULT ''`
 
+// migrateAddNode adds node column for multi-node support. Idempotent.
+const migrateAddNodeEvents = `ALTER TABLE events ADD COLUMN node TEXT NOT NULL DEFAULT ''`
+const migrateAddNodeSessions = `ALTER TABLE sessions ADD COLUMN node TEXT NOT NULL DEFAULT ''`
+const migrateAddNodeAggregates = `ALTER TABLE event_aggregates ADD COLUMN node TEXT NOT NULL DEFAULT ''`
+const migrateAddNodeChains = `ALTER TABLE causal_chains ADD COLUMN node TEXT NOT NULL DEFAULT ''`
+
 const chainsSchema = `
 CREATE TABLE IF NOT EXISTS causal_chains (
-	id              TEXT PRIMARY KEY,       -- e.g. "tail-medium-cuLaunchKernel"
-	detected_at     INTEGER NOT NULL,       -- unix nanos (when chain was detected)
-	severity        TEXT NOT NULL,           -- HIGH, MEDIUM, LOW
-	summary         TEXT NOT NULL,           -- one-line description
-	root_cause      TEXT NOT NULL,           -- human-readable root cause
-	explanation     TEXT NOT NULL,           -- paragraph explaining the chain
-	recommendations TEXT NOT NULL DEFAULT '',-- JSON array of strings
-	cuda_op         TEXT NOT NULL DEFAULT '',-- affected CUDA/driver op
+	id              TEXT NOT NULL,           -- e.g. "tail-medium-cuLaunchKernel"
+	detected_at     INTEGER NOT NULL,        -- unix nanos (when chain was detected)
+	severity        TEXT NOT NULL,            -- HIGH, MEDIUM, LOW
+	summary         TEXT NOT NULL,            -- one-line description
+	root_cause      TEXT NOT NULL,            -- human-readable root cause
+	explanation     TEXT NOT NULL,            -- paragraph explaining the chain
+	recommendations TEXT NOT NULL DEFAULT '', -- JSON array of strings
+	cuda_op         TEXT NOT NULL DEFAULT '', -- affected CUDA/driver op
 	cuda_p99_us     INTEGER NOT NULL DEFAULT 0,
 	cuda_p50_us     INTEGER NOT NULL DEFAULT 0,
 	tail_ratio      REAL NOT NULL DEFAULT 0,
-	timeline        TEXT NOT NULL DEFAULT '' -- JSON array of timeline events
+	timeline        TEXT NOT NULL DEFAULT '', -- JSON array of timeline events
+	node            TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (id, node)
 );
 
 CREATE INDEX IF NOT EXISTS idx_chains_detected_at ON causal_chains(detected_at);
@@ -168,7 +177,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	python_ver TEXT NOT NULL DEFAULT '',
 	ingero_ver TEXT NOT NULL DEFAULT '',
 	pid_filter TEXT NOT NULL DEFAULT '',
-	flags      TEXT NOT NULL DEFAULT ''
+	flags      TEXT NOT NULL DEFAULT '',
+	node       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at);
 `
@@ -203,7 +213,8 @@ CREATE TABLE IF NOT EXISTS event_aggregates (
 	min_dur   INTEGER NOT NULL DEFAULT 0,
 	max_dur   INTEGER NOT NULL DEFAULT 0,
 	sum_arg0  INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (bucket, source, op, pid)
+	node      TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (bucket, source, op, pid, node)
 );
 CREATE INDEX IF NOT EXISTS idx_aggregates_bucket ON event_aggregates(bucket);
 `
@@ -376,6 +387,8 @@ type Store struct {
 
 	maxDBSize atomic.Int64 // 0 = no limit, >0 = target max DB+WAL+SHM in bytes
 
+	node string // node name for multi-node tagging (set once via SetNode)
+
 	mu      sync.Mutex
 	closed  bool
 }
@@ -390,6 +403,7 @@ type QueryParams struct {
 	Source uint8         // filter by source (0 = all)
 	Op     uint8         // filter by op (0 = all, only used if Source > 0)
 	Limit  int           // max results (0 = 10000, -1 = unlimited)
+	Nodes  []string      // filter by node names (empty = all nodes)
 }
 
 // SystemSnapshot holds system metrics for a single point in time.
@@ -422,6 +436,7 @@ type Session struct {
 	IngeroVer string
 	PIDFilter string
 	Flags     string
+	Node      string // hostname or node name (empty = single-node / unset)
 }
 
 // Aggregate is a per-minute summary of events that were not individually stored.
@@ -437,6 +452,7 @@ type Aggregate struct {
 	MinDur  int64  // minimum duration (nanos) in this bucket
 	MaxDur  int64  // maximum duration (nanos) in this bucket
 	SumArg0 int64  // sum of arg0 values — for mm_page_alloc (total bytes allocated)
+	Node    string // hostname or node name (empty = single-node / unset)
 }
 
 // AggregateTotals summarizes event counts across all aggregates for a time range.
@@ -713,6 +729,14 @@ func New(dbPath string) (*Store, error) {
 	db.Exec("INSERT OR REPLACE INTO schema_info (key, value) VALUES ('version', '0.8')")
 	db.Exec("INSERT OR REPLACE INTO schema_info (key, value) VALUES ('cgroup_metadata_note', 'cgroup_id → container_id mapping. Populated during K8s tracing. JOIN with events.cgroup_id for container context.')")
 
+	// v0.9: Add node column for multi-node support. Idempotent.
+	db.Exec(migrateAddNodeEvents)
+	db.Exec(migrateAddNodeSessions)
+	db.Exec(migrateAddNodeAggregates)
+	db.Exec(migrateAddNodeChains)
+	db.Exec("CREATE INDEX IF NOT EXISTS idx_events_node ON events(node) WHERE node != ''")
+	db.Exec("INSERT OR REPLACE INTO schema_info (key, value) VALUES ('version', '0.9')")
+
 	// When running as root via sudo, chown the DB file to the invoking
 	// user so non-sudo commands (explain, query) can open it.
 	if dbPath != ":memory:" {
@@ -833,8 +857,8 @@ func (s *Store) flushBatch(batch []events.Event) {
 	}
 
 	// Prepare: event insert uses stack_hash (integer FK) instead of inline JSON.
-	evtStmt, err := tx.Prepare(`INSERT INTO events (timestamp, pid, tid, source, op, duration, gpu_id, arg0, arg1, ret_code, stack_hash, cgroup_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	evtStmt, err := tx.Prepare(`INSERT INTO events (timestamp, pid, tid, source, op, duration, gpu_id, arg0, arg1, ret_code, stack_hash, cgroup_id, node)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return
@@ -880,6 +904,10 @@ func (s *Store) flushBatch(batch []events.Event) {
 				}
 			}
 		}
+		node := evt.Node
+		if node == "" {
+			node = s.node
+		}
 		evtStmt.Exec(
 			evt.Timestamp.UnixNano(),
 			evt.PID,
@@ -893,6 +921,7 @@ func (s *Store) flushBatch(batch []events.Event) {
 			evt.RetCode,
 			stackHash,
 			evt.CGroupID,
+			node,
 		)
 	}
 
@@ -1004,6 +1033,18 @@ func ParseSize(s string) (int64, error) {
 // after every flush and during periodic pruning (every DefaultPruneInterval).
 func (s *Store) SetMaxDBSize(bytes int64) {
 	s.maxDBSize.Store(bytes)
+}
+
+// SetNode sets the node name for multi-node tagging. All events, sessions,
+// and aggregates written after this call will include the node name.
+// Call once at startup before Run(). Empty string = single-node mode (default).
+func (s *Store) SetNode(node string) {
+	s.node = node
+}
+
+// Node returns the configured node name (empty = single-node mode).
+func (s *Store) Node() string {
+	return s.node
 }
 
 // diskUsage returns the total size of the DB file + WAL + SHM in bytes.
@@ -1141,6 +1182,22 @@ func appendPIDFilter(query string, args []interface{}, q QueryParams, colPrefix 
 	return query, args
 }
 
+// appendNodeFilter appends a node filter clause to a SQL query.
+func appendNodeFilter(query string, args []interface{}, nodes []string, colPrefix string) (string, []interface{}) {
+	if len(nodes) == 1 {
+		query += fmt.Sprintf(" AND %snode = ?", colPrefix)
+		args = append(args, nodes[0])
+	} else if len(nodes) > 1 {
+		placeholders := make([]string, len(nodes))
+		for i, n := range nodes {
+			placeholders[i] = "?"
+			args = append(args, n)
+		}
+		query += fmt.Sprintf(" AND %snode IN (%s)", colPrefix, strings.Join(placeholders, ","))
+	}
+	return query, args
+}
+
 // Query retrieves events matching the given parameters.
 // Stack traces are resolved via LEFT JOIN against the stack_traces interning table.
 // Prefers resolved frames over raw IPs for historical investigation.
@@ -1148,7 +1205,7 @@ func (s *Store) Query(q QueryParams) ([]events.Event, error) {
 	query := `SELECT e.timestamp, e.pid, e.tid, e.source, e.op, e.duration,
 		e.gpu_id, e.arg0, e.arg1, e.ret_code,
 		COALESCE(st.frames, ''), COALESCE(st.ips, ''),
-		e.cgroup_id
+		e.cgroup_id, e.node
 	FROM events e
 	LEFT JOIN stack_traces st ON e.stack_hash = st.hash
 	WHERE 1=1`
@@ -1170,6 +1227,9 @@ func (s *Store) Query(q QueryParams) ([]events.Event, error) {
 
 	// PID filter (single or multi).
 	query, args = appendPIDFilter(query, args, q, "e.")
+
+	// Node filter.
+	query, args = appendNodeFilter(query, args, q.Nodes, "e.")
 
 	// Source filter.
 	if q.Source > 0 {
@@ -1217,8 +1277,9 @@ func (s *Store) Query(q QueryParams) ([]events.Event, error) {
 			framesJSON string
 			ipsJSON    string
 			cgroupID   uint64
+			node       string
 		)
-		if err := rows.Scan(&tsNanos, &pid, &tid, &source, &op, &durNanos, &gpuID, &arg0, &arg1, &retCode, &framesJSON, &ipsJSON, &cgroupID); err != nil {
+		if err := rows.Scan(&tsNanos, &pid, &tid, &source, &op, &durNanos, &gpuID, &arg0, &arg1, &retCode, &framesJSON, &ipsJSON, &cgroupID, &node); err != nil {
 			return nil, fmt.Errorf("scanning event row: %w", err)
 		}
 		evt := events.Event{
@@ -1232,6 +1293,7 @@ func (s *Store) Query(q QueryParams) ([]events.Event, error) {
 			Args:      [2]uint64{arg0, arg1},
 			RetCode:   retCode,
 			CGroupID:  cgroupID,
+			Node:      node,
 		}
 		// Prefer resolved frames; fall back to raw IPs for old DBs.
 		evt.Stack = deserializeStackFrames(framesJSON)
@@ -1274,7 +1336,7 @@ func (s *Store) QueryRich(q QueryParams) ([]RichEvent, error) {
 		COALESCE(o.name, 'OP_' || e.op),
 		COALESCE(o.description, ''),
 		COALESCE(pn.name, ''),
-		e.cgroup_id
+		e.cgroup_id, e.node
 	FROM events e
 	LEFT JOIN stack_traces st ON e.stack_hash = st.hash
 	LEFT JOIN sources s ON e.source = s.id
@@ -1295,6 +1357,7 @@ func (s *Store) QueryRich(q QueryParams) ([]RichEvent, error) {
 		args = append(args, q.To.UnixNano())
 	}
 	query, args = appendPIDFilter(query, args, q, "e.")
+	query, args = appendNodeFilter(query, args, q.Nodes, "e.")
 	if q.Source > 0 {
 		query += " AND e.source = ?"
 		args = append(args, q.Source)
@@ -1337,10 +1400,11 @@ func (s *Store) QueryRich(q QueryParams) ([]RichEvent, error) {
 			srcName, srcDesc, opName, opDesc string
 			procName   string
 			cgroupID   uint64
+			node       string
 		)
 		if err := rows.Scan(&tsNanos, &pid, &tid, &source, &op, &durNanos,
 			&gpuID, &arg0, &arg1, &retCode, &framesJSON, &ipsJSON,
-			&srcName, &srcDesc, &opName, &opDesc, &procName, &cgroupID); err != nil {
+			&srcName, &srcDesc, &opName, &opDesc, &procName, &cgroupID, &node); err != nil {
 			return nil, fmt.Errorf("scanning rich event: %w", err)
 		}
 		re := RichEvent{
@@ -1355,6 +1419,7 @@ func (s *Store) QueryRich(q QueryParams) ([]RichEvent, error) {
 				Args:      [2]uint64{arg0, arg1},
 				RetCode:   retCode,
 				CGroupID:  cgroupID,
+				Node:      node,
 			},
 			SourceName:  srcName,
 			SourceDesc:  srcDesc,
@@ -1611,6 +1676,7 @@ type StoredChain struct {
 	CUDAP50us       int64
 	TailRatio       float64
 	Timeline        []TimelineEntry
+	Node            string
 }
 
 // TimelineEntry is a single event in a causal chain timeline.
@@ -1642,8 +1708,8 @@ func (s *Store) RecordChains(chains []StoredChain) {
 	}
 
 	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO causal_chains
-		(id, detected_at, severity, summary, root_cause, explanation, recommendations, cuda_op, cuda_p99_us, cuda_p50_us, tail_ratio, timeline)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(id, detected_at, severity, summary, root_cause, explanation, recommendations, cuda_op, cuda_p99_us, cuda_p50_us, tail_ratio, timeline, node)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return
@@ -1661,6 +1727,10 @@ func (s *Store) RecordChains(chains []StoredChain) {
 			tl = []TimelineEntry{}
 		}
 		tlJSON, _ := json.Marshal(tl)
+		node := ch.Node
+		if node == "" {
+			node = s.node
+		}
 		stmt.Exec(
 			ch.ID,
 			ch.DetectedAt.UnixNano(),
@@ -1674,6 +1744,7 @@ func (s *Store) RecordChains(chains []StoredChain) {
 			ch.CUDAP50us,
 			ch.TailRatio,
 			string(tlJSON),
+			node,
 		)
 	}
 
@@ -1823,16 +1894,21 @@ func (s *Store) QuerySnapshots(q QueryParams) ([]SystemSnapshot, error) {
 // StartSession inserts a new session row and returns the auto-increment ID.
 // Called at the beginning of 'ingero trace' to record HW/SW context.
 func (s *Store) StartSession(sess Session) (int64, error) {
+	node := sess.Node
+	if node == "" {
+		node = s.node
+	}
 	result, err := s.db.Exec(`INSERT INTO sessions
 		(started_at, gpu_model, gpu_driver, cpu_model, cpu_cores, mem_total,
-		 kernel, os_release, cuda_ver, python_ver, ingero_ver, pid_filter, flags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 kernel, os_release, cuda_ver, python_ver, ingero_ver, pid_filter, flags, node)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.StartedAt.UnixNano(),
 		sess.GPUModel, sess.GPUDriver,
 		sess.CPUModel, sess.CPUCores, sess.MemTotal,
 		sess.Kernel, sess.OSRelease,
 		sess.CUDAVer, sess.PythonVer, sess.IngeroVer,
 		sess.PIDFilter, sess.Flags,
+		node,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("inserting session: %w", err)
@@ -1906,8 +1982,8 @@ func (s *Store) RecordAggregates(aggs []Aggregate) {
 	}
 
 	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO event_aggregates
-		(bucket, source, op, pid, count, stored, sum_dur, min_dur, max_dur, sum_arg0)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		(bucket, source, op, pid, count, stored, sum_dur, min_dur, max_dur, sum_arg0, node)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return
@@ -1915,7 +1991,11 @@ func (s *Store) RecordAggregates(aggs []Aggregate) {
 	defer stmt.Close()
 
 	for _, a := range aggs {
-		stmt.Exec(a.Bucket, a.Source, a.Op, a.PID, a.Count, a.Stored, a.SumDur, a.MinDur, a.MaxDur, a.SumArg0)
+		node := a.Node
+		if node == "" {
+			node = s.node
+		}
+		stmt.Exec(a.Bucket, a.Source, a.Op, a.PID, a.Count, a.Stored, a.SumDur, a.MinDur, a.MaxDur, a.SumArg0, node)
 	}
 
 	tx.Commit()
